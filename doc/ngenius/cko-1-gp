@@ -1,0 +1,337 @@
+You need two things here: the error detail actually reaching the logs, and then a short list of the usual causes. Today the handler logs only one WARN line (Wallet token rejected: WALLET_TOKEN_INVALID (...)), with no root cause or stack trace. Tink's real reason, for example "cannot verify signature", "cannot decrypt" or a failed key download, is in the exception's cause, and that never reaches the log.
+
+Below are the changes for the standalone checkout project. I haven't compiled or run them.
+
+1. Log the real reason
+
+GlobalExceptionHandler: replace the wallet handler:
+
+java
+    @ExceptionHandler(WalletDecryptionException.class)
+    ResponseEntity<ErrorResponse> wallet(WalletDecryptionException ex) {
+        Throwable root = rootCause(ex);
+        log.atWarn()
+                .setMessage("Wallet token rejected: {} - {} (root cause: {}: {})")
+                .addArgument(ex.getCode()).addArgument(ex.getMessage())
+                .addArgument(root.getClass().getSimpleName()).addArgument(root.getMessage())
+                .addKeyValue("wallet.error", ex.getCode())
+                .addKeyValue("wallet.detail", ex.getMessage())
+                .addKeyValue("wallet.root_cause", root.getClass().getName() + ": " + root.getMessage())
+                .setCause(log.isDebugEnabled() ? ex : null)      // full stack trace at DEBUG (QA)
+                .log();
+        return build(HttpStatus.valueOf(422), ex.getCode(), ex.getPublicMessage(), null);
+    }
+
+    private static Throwable rootCause(Throwable ex) {
+        Throwable t = ex;
+        while (t.getCause() != null && t.getCause() != t) {
+            t = t.getCause();
+        }
+        return t;
+    }
+
+GooglePayDecryptor.decrypt(String): log safe facts about the token before Tink runs, and name the step that failed:
+
+java
+    private static final Logger log = LoggerFactory.getLogger(GooglePayDecryptor.class);
+
+    public DecryptedWalletCard decrypt(String walletToken) {
+        if (walletToken == null || walletToken.isBlank()) {
+            throw WalletDecryptionException.invalid("Google Pay token is missing");
+        }
+        logTokenShape(walletToken);
+        String json;
+        try {
+            json = unsealer.unseal(walletToken);
+        } catch (GeneralSecurityException | RuntimeException e) {
+            throw WalletDecryptionException.invalid("Google Pay unseal failed (" + reason(e) + "): " + e.getMessage(), e);
+        }
+        // ... rest unchanged
+    }
+
+    /** Only metadata: versions, sizes, expirations. Never the encrypted message or signatures. */
+    private void logTokenShape(String walletToken) {
+        if (!log.isDebugEnabled()) {
+            return;
+        }
+        try {
+            JsonNode token = objectMapper.readTree(walletToken);
+            JsonNode signedMessage = token.path("signedMessage");
+            JsonNode signedKey = token.path("intermediateSigningKey").path("signedKey");
+            log.atDebug().setMessage("Google Pay token received")
+                    .addKeyValue("gpay.protocol_version", token.path("protocolVersion").asString())
+                    .addKeyValue("gpay.signed_message_is_string", signedMessage.isString())   // must be true
+                    .addKeyValue("gpay.signed_message_length", signedMessage.isString() ? signedMessage.stringValue().length() : -1)
+                    .addKeyValue("gpay.signed_key_is_string", signedKey.isString())           // must be true
+                    .addKeyValue("gpay.intermediate_key_expiration",
+                            signedKey.isString() ? objectMapper.readTree(signedKey.stringValue()).path("keyExpiration").asString() : null)
+                    .log();
+        } catch (RuntimeException e) {
+            log.debug("Google Pay token is not JSON: {}", e.getMessage());
+        }
+    }
+
+    /** A readable step name for Tink's GeneralSecurityException (its own message stays in the detail). */
+    private static String reason(Throwable e) {
+        String text = String.valueOf(e.getMessage()).toLowerCase();
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.io.IOException) {
+                return "could not download Google's signing keys (network / proxy)";
+            }
+        }
+        if (text.contains("expired")) return "intermediate signing key expired";
+        if (text.contains("verify")) return "signature check failed: wrong environment, recipientId or token changed";
+        if (text.contains("decrypt")) return "decryption failed: frontend uses a different public key";
+        if (text.contains("version")) return "protocol version mismatch (expected ECv2)";
+        return "unknown";
+    }
+
+Imports: org.slf4j.Logger, org.slf4j.LoggerFactory, tools.jackson.databind.JsonNode. The keyword matching in reason(...) is a best guess; I haven't checked it against Tink's actual messages. The real Tink message is always kept in the detail, so the cause stays visible either way.
+
+2. Show the configuration at startup
+
+Most QA failures are a configuration mismatch, so log what the backend expects. Add this to the Google Pay bean in WalletAutoConfiguration, right after the recipient is built:
+
+java
+        for (String privateKey : privateKeys) {
+            log.info("Google Pay key: frontend tokenizationSpecification.parameters.publicKey must be {}",
+                    googlePublicKey(WalletKeys.ecPrivateKey(WalletKeys.decode(privateKey))));
+        }
+        log.info("Google Pay expects: environment {} (frontend PaymentsClient environment must match), "
+                        + "recipientId merchant:{}, protocolVersion ECv2 (frontend apiVersion 2)",
+                properties.environment(), properties.merchantId());
+        checkGoogleKeysReachable(properties.environment());
+java
+    /** The value Google Pay wants as publicKey: base64 of the uncompressed EC point (65 bytes), derived from our key. */
+    private static String googlePublicKey(PrivateKey privateKey) {
+        var spec = org.bouncycastle.jce.ECNamedCurveTable.getParameterSpec("secp256r1");
+        var point = spec.getG().multiply(((java.security.interfaces.ECPrivateKey) privateKey).getS()).normalize();
+        return Base64.getEncoder().encodeToString(point.getEncoded(false));
+    }
+
+    /** Tink downloads Google's signing keys on the first token: check now that QA can reach them. */
+    private static void checkGoogleKeysReachable(GooglePayProperties.Environment environment) {
+        String url = environment == GooglePayProperties.Environment.PRODUCTION
+                ? "https://payments.developers.google.com/paymentmethodtoken/keys.json"
+                : "https://payments.developers.google.com/paymentmethodtoken/test/keys.json";
+        try {
+            var connection = (java.net.HttpURLConnection) java.net.URI.create(url).toURL().openConnection();
+            connection.setConnectTimeout(5000);
+            connection.setReadTimeout(5000);
+            log.info("Google Pay signing keys reachable: {} -> HTTP {}", url, connection.getResponseCode());
+        } catch (Exception e) {
+            log.error("Google Pay signing keys NOT reachable: {} ({}). Every Google Pay token will fail. "
+                    + "Check egress / proxy (-Dhttps.proxyHost -Dhttps.proxyPort)", url, e.toString());
+        }
+    }
+
+BouncyCastle is already on the classpath for Apple Pay. The keys check only logs; it doesn't stop startup.
+
+3. QA configuration
+
+application-qa.yml:
+
+yaml
+logging:
+  level:
+    com.company.wallet: DEBUG          # token shape + full stack trace of the rejection
+    com.google.crypto.tink: DEBUG
+
+To find a failed request, use the X-Correlation-Id response header. Search the logs for that correlationId together with wallet.error; the new WARN line and the DEBUG lines around it show the cause.
+
+4. Likely causes in QA, by what the new log shows
+Log shows	Cause	Fix
+could not download Google's signing keys, or "NOT reachable" at startup	QA has no outbound access to payments.developers.google.com, or the JVM doesn't use the proxy	open egress, or start with -Dhttps.proxyHost=… -Dhttps.proxyPort=…
+signature check failed	environment mismatch: frontend TEST but backend PRODUCTION, or the reverse	GOOGLE_PAY_ENVIRONMENT must equal the frontend's PaymentsClient environment
+signature check failed with the environment correct	recipientId mismatch: GOOGLE_PAY_MERCHANT_ID isn't the merchant ID the token was made for	Google's docs say TEST tokens use a fixed test merchant ID (12345678901234567890); check that value and what your frontend sends in merchantInfo.merchantId
+signature check failed, and signed_message_is_string=false	the client parsed signedMessage/signedKey into objects, or changed the token	the client must JSON.parse the token once only; those two fields stay strings
+decryption failed	the frontend's publicKey isn't the public half of GOOGLE_PAY_PRIVATE_KEYS	compare with the publicKey printed at startup
+intermediate signing key expired or WALLET_TOKEN_EXPIRED	an old token was reused, or the QA server clock is off	get a fresh token from the device; check NTP on the QA host
+protocol version mismatch	frontend uses apiVersion: 1 (ECv1)	apiVersion: 2, apiVersionMinor: 0
+WALLET_TOKEN_UNSUPPORTED authMethod	the frontend allows an auth method we don't handle	allowedAuthMethods: ["PAN_ONLY", "CRYPTOGRAM_3DS"]
+
+From experience with Google Pay, QA environments most often fail on the first three rows: no outbound access to Google's key URL, the wrong environment, or the wrong merchant ID. After this change, one failed request plus the startup log will show which it is. If you paste those lines (they contain nothing sensitive), I can tell you the exact fix.
+
+all tried. log key and merchantid  for debugging purpose and why it is failing as well. just provide only those file ad changes , don't generate full code
+
+I won't log the private key or put it in any log line. Anyone with log access could then decrypt every Google Pay token, and it breaks PCI DSS. The changes below log what you need to compare instead: the merchant id and recipientId, the environment, each key's public key (exactly the value the frontend must use as publicKey) and a fingerprint. With diagnostics switched on, they also log why each token fails: on a failure, the token is retried with each combination of environment (TEST/PRODUCTION) and merchant id, and the log says which combination works.
+
+I haven't compiled or run these changes.
+
+1. wallet/spring/GooglePayProperties.java
+
+Add one component:
+
+java
+        @DefaultValue("false") boolean diagnostics,   // QA only: on a failure, find the config that would work
+2. wallet/googlepay/GooglePayDecryptor.java
+
+Add the field, an interface and a second constructor. The existing constructor stays, so the tests are unaffected:
+
+java
+    /** QA diagnostics: retries a failed token with other settings and says which one works. */
+    @FunctionalInterface
+    public interface Diagnostics {
+        String explain(String sealedMessage);
+    }
+
+    private static final Logger log = LoggerFactory.getLogger(GooglePayDecryptor.class);
+    private final Diagnostics diagnostics;    // null = off
+
+    public GooglePayDecryptor(Unsealer unsealer, ObjectMapper objectMapper, Clock clock) {
+        this(unsealer, objectMapper, clock, null);
+    }
+
+    public GooglePayDecryptor(Unsealer unsealer, ObjectMapper objectMapper, Clock clock, Diagnostics diagnostics) {
+        this.unsealer = unsealer;
+        this.objectMapper = objectMapper;
+        this.clock = clock;
+        this.diagnostics = diagnostics;
+    }
+
+In decrypt(String), replace the unseal try/catch:
+
+java
+        String json;
+        try {
+            json = unsealer.unseal(walletToken);
+        } catch (GeneralSecurityException | RuntimeException e) {
+            String why = reason(e);
+            String detail = "Google Pay unseal failed (" + why + "): " + e.getMessage();
+            if (diagnostics != null) {
+                String result = diagnostics.explain(walletToken);
+                log.atWarn().setMessage("Google Pay diagnostics: {}").addArgument(result)
+                        .addKeyValue("gpay.failure_reason", why)
+                        .addKeyValue("gpay.diagnostics", result)
+                        .log();
+                detail += " | diagnostics: " + result;
+            }
+            throw WalletDecryptionException.invalid(detail, e);
+        }
+
+Add this helper. Tink checks messageExpiration itself, so an expired token shows up here, not as WALLET_TOKEN_EXPIRED:
+
+java
+    private static String reason(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.io.IOException) {
+                return "Google signing keys could not be downloaded (network / proxy)";
+            }
+        }
+        String m = String.valueOf(e.getMessage()).toLowerCase();
+        if (m.contains("expired payload")) return "token expired (messageExpiration passed): get a fresh token";
+        if (m.contains("expired")) return "Google intermediate signing key expired";
+        if (m.contains("verify")) return "signature check failed: environment or merchant id (recipientId) mismatch, or token changed";
+        if (m.contains("decrypt")) return "decryption failed: frontend publicKey is not the public half of our private key";
+        if (m.contains("version")) return "protocol version mismatch (backend expects ECv2)";
+        return "unknown";
+    }
+
+The keyword matching is a best guess; I haven't checked it against Tink's actual messages. Tink's own message is always kept in the detail, so the real reason stays visible.
+
+Imports: org.slf4j.Logger, org.slf4j.LoggerFactory.
+
+3. wallet/spring/WalletAutoConfiguration.java, in googlePayDecryptor(...)
+
+Replace the log.info("Google Pay decryption ready ...") line and the return:
+
+java
+        log.info("Google Pay config: environment {}, merchantId {}, recipientId merchant:{}, protocolVersion ECv2, "
+                        + "diagnostics {}", properties.environment(), properties.merchantId(), properties.merchantId(),
+                properties.diagnostics() ? "ON" : "off");
+        for (int i = 0; i < privateKeys.size(); i++) {
+            String publicKey = googlePublicKey(WalletKeys.ecPrivateKey(WalletKeys.decode(privateKeys.get(i))));
+            log.info("Google Pay key {}: publicKey (must equal the frontend's tokenizationSpecification.parameters.publicKey) {}"
+                    + " | fingerprint sha256:{}", i + 1, publicKey, fingerprint(publicKey));
+        }
+
+        GooglePayDecryptor.Diagnostics diagnostics = properties.diagnostics()
+                ? googlePayDiagnostics(properties.merchantId(), privateKeys) : null;
+        return new GooglePayDecryptor(recipient::unseal, mapper(objectMapper), clock.getIfAvailable(Clock::systemUTC),
+                diagnostics);
+    }
+
+    /** Google Pay's publicKey value: base64 of the uncompressed EC point, derived from our private key. */
+    private static String googlePublicKey(PrivateKey privateKey) {
+        var spec = org.bouncycastle.jce.ECNamedCurveTable.getParameterSpec("secp256r1");
+        var point = spec.getG().multiply(((java.security.interfaces.ECPrivateKey) privateKey).getS()).normalize();
+        return Base64.getEncoder().encodeToString(point.getEncoded(false));
+    }
+
+    /** First 16 hex chars of SHA-256: compare keys between environments without printing them. */
+    private static String fingerprint(String value) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash).substring(0, 16);
+        } catch (GeneralSecurityException e) {
+            return "n/a";
+        }
+    }
+
+    /**
+     * Retries a failed token with each environment and merchant id. The setting that gives OK is the right one;
+     * if none does, the error says why (keys download, decryption = wrong publicKey, expired, ...).
+     */
+    private static GooglePayDecryptor.Diagnostics googlePayDiagnostics(String merchantId, List<String> privateKeys) {
+        Set<String> merchantIds = new LinkedHashSet<>(List.of(merchantId, "12345678901234567890"));  // + Google's TEST merchant id
+        return sealed -> {
+            List<String> results = new ArrayList<>();
+            for (GooglePayProperties.Environment env : GooglePayProperties.Environment.values()) {
+                for (String id : merchantIds) {
+                    try {
+                        PaymentMethodTokenRecipient.Builder b = new PaymentMethodTokenRecipient.Builder()
+                                .fetchSenderVerifyingKeysWith(env == GooglePayProperties.Environment.PRODUCTION
+                                        ? GooglePaymentsPublicKeysManager.INSTANCE_PRODUCTION
+                                        : GooglePaymentsPublicKeysManager.INSTANCE_TEST)
+                                .recipientId("merchant:" + id)
+                                .protocolVersion("ECv2");
+                        for (String k : privateKeys) {
+                            b.addRecipientPrivateKey(WalletKeys.base64Pkcs8(k));
+                        }
+                        b.build().unseal(sealed);
+                        results.add(env + "+merchant:" + id + "=OK");
+                    } catch (Exception e) {
+                        results.add(env + "+merchant:" + id + "=" + e.getClass().getSimpleName() + "(" + e.getMessage() + ")");
+                    }
+                }
+            }
+            return String.join(" ; ", results);
+        };
+    }
+
+Imports: java.nio.charset.StandardCharsets, java.security.MessageDigest, java.util.ArrayList, java.util.HexFormat, java.util.LinkedHashSet, java.util.Set (plus java.security.PrivateKey and java.util.Base64, if the file doesn't have them yet).
+
+The extra merchant id 12345678901234567890 is the test merchant id Google documents for TEST-environment tokens; I'm going from memory on that, so if no combination works, check it.
+
+4. common/exception/GlobalExceptionHandler.java
+
+Use the wallet handler from my last answer, which logs wallet.detail and wallet.root_cause. The diagnostics result is part of the detail, so it lands on the same WARN line.
+
+5. application-qa.yml
+yaml
+wallet:
+  google-pay:
+    diagnostics: true                  # QA only, never in prod: unseals a failed token several times
+
+logging:
+  level:
+    com.company.wallet: DEBUG
+How to read it
+
+At startup:
+
+Google Pay config: environment TEST, merchantId BCR2DN4T..., recipientId merchant:BCR2DN4T..., ...
+Google Pay key 1: publicKey ... BOdoXP+9Aq473Svn... | fingerprint sha256:3f9a1c...
+
+On a failed token:
+
+Google Pay diagnostics: TEST+merchant:BCR2DN4T...=GeneralSecurityException(cannot verify signature) ;
+                        TEST+merchant:12345678901234567890=OK ; PRODUCTION+...=...
+Diagnostics result	Fix
+a combination other than your configuration is OK	set GOOGLE_PAY_ENVIRONMENT and/or GOOGLE_PAY_MERCHANT_ID to that combination
+all fail with IOException / UnknownHost / SSL	QA can't reach payments.developers.google.com: open egress, or start with -Dhttps.proxyHost/-Dhttps.proxyPort
+all fail with cannot decrypt	the frontend's publicKey ≠ the publicKey in the startup log: give the frontend that value, or deploy the matching private key
+all fail with cannot verify signature	the token was changed on the way (the client re-encoded signedMessage/signedKey), or it's an ECv1 token (frontend apiVersion must be 2)
+expired payload	the token is too old: get a fresh one from the device; check the QA server clock
+
+When it works, switch diagnostics back off. Paste the two startup lines and one diagnostics line here (they contain nothing secret) and I'll tell you the exact fix.
